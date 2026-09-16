@@ -3,12 +3,13 @@ from ncatbot.core		import registrar
 from ncatbot.event.qq	import PokeNotifyEvent
 
 from pathlib	import Path
+from typing		import Dict, List
 
-from .core	import DataWeight
 from .utils	import is_from_group, easier_send
 
 import os
 import random
+import json
 
 
 PLUGIN_NAME	= "喵璃の戳一戳回应"
@@ -28,42 +29,51 @@ class MiaoLiPoke(NcatBotPlugin):
 		
 		super().__init__(*args, **kwargs)
 		
-		self.reply_weight: DataWeight = None
+		self.reply_weight: Dict[str, float] = {}
 	
-	def choice_reply(self) -> str:
+	def choice_reply(self, n: int = 1) -> List[str]:
 		
 		"""
-		通过 self.reply_weight 与 random.choices 获取回复
-		仅检查当前是否初始化 不检查是否有数据可用
-		这是设计 不是bug喵
+		通过 self.reply_weight 与 random.choices 获取 n 个回复
+		不检查是否有数据可用 这是设计 不是bug喵
 		"""
 		
-		if not isinstance(self.reply_weight, DataWeight):
-			raise RuntimeError(f"未初始化")
+		data	= list(self.reply_weight.keys())
+		weights	= list(self.reply_weight.values())
 		
-		data	= self.reply_weight.data
-		weights	= self.reply_weight.weights
+		return random.choices(data, weights=weights, k=n)
+	
+	def load_weight(self, path: str, encoding: str = "utf-8") -> Dict[str, float]:
+	
+		"""
+		接受一个 path 与一个 可选的encoding
+		会校验路径是否存在 不存在抛出 FileNotFoundError
+		存在则使用 json.loads 加载并返回字典
+		"""
 		
-		return random.choices(data, weights=weights, k=1)[0]
+		self.logger.debug(f"path -> {path}")
+		
+		if not os.path.isfile(path):
+			raise FileNotFoundError(f"权重文件不存在")
+		
+		weight_json = Path(path).read_text(encoding=encoding)
+		weight_dict	= json.loads(weight_json)
+		
+		return weight_dict
 	
 	async def on_load(self) -> None:
-		
-		# NOTE: 这里看实际需求将其转为可重复使用的函数 而不是 on_load 单次加载
 		
 		encoding	= self.config.get("encoding", "utf-8")
 		weight_path	= self.config.get("weight_file", _DEFAULT_WEIGHT_FILE_PATH)
 		
-		self.logger.info(f"权重文件路径: {weight_path}")
+		self.reply_weight = self.load_weight(weight_path, encoding=encoding)
 		
-		if not os.path.isfile(weight_path):
-			raise RuntimeError(f"权重文件不存在")
+		if self.reply_weight:
+			self.logger.info(f"权重加载成功: {len(self.reply_weight)} 个")
 		
-		self.reply_weight = DataWeight.from_file(weight_path, encoding=encoding)
+		else:
+			self.logger.warning(f"无权重 可能导致运行时错误")
 		
-		if len(self.reply_weight):
-			self.reply_weight.normalize()
-		
-		self.logger.info(f"权重加载成功: {len(self.reply_weight)} 个")
 		self.logger.info(f"{PLUGIN_NAME} 已加载")
 	
 	async def on_close(self) -> None:
@@ -81,12 +91,15 @@ class MiaoLiPoke(NcatBotPlugin):
 			return
 		
 		from_group	= is_from_group(event)
-		chat_id		= event.group_id if is_from_group else event.user_id
+		chat_id		= event.group_id if from_group else event.user_id
+		
+		replies	= set(self.choice_reply(n=10)) # TODO: 将n改为从配置文件读取
+		reply	= random.choice(tuple(replies))
 		
 		await easier_send(
 			ncatbot_api	= self.api,
 			chat_id		= chat_id,
-			message		= self.choice_reply(),
+			message		= reply,
 			to_group	= from_group
 		)
 		

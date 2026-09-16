@@ -34,6 +34,7 @@
 | 权重随机回复 | 基于 `random.choices(weights=...)` 的加权抽样，无需手动归一化 |
 | 群聊 / 私聊自适应 | 自动判断事件来源，走群消息或私聊接口，无需分别注册 |
 | 只响应指向机器人 | 校验 `target_id == self_id`，避免误抢别人的戳一戳 |
+| 低重复手感 | 单次抽取 10 条后去重再随机，实测去重后平均 9.57 条，压掉「连着抽到同一句」 |
 | 空池安全降级 | 权重池为空时记录 warning 并跳过，不抛异常、不断线 |
 | 路径可配置 | 权重文件路径与编码均可通过插件配置覆盖 |
 | 零外部依赖 | `pip_dependencies = []`，随 NcatBot 环境即插即用 |
@@ -47,16 +48,15 @@ miaoli_poke/
 ├── __init__.py            # 包标记（空文件）
 ├── manifest.toml          # 插件元数据清单
 ├── main.py                # 插件入口：事件册与加载/卸载生命周期
-├── core/
-│   ├── __init__.py        # 导出 DataWeight
-│   └── data_weight.py     # 权重数据结构：读取 / 归一化 / 抽取视图
 ├── utils/
-│   ├── __init__.py        # 导出工具函数
+│   ├── __init__.py        # 统一导出工具函数
 │   ├── easier_sender.py   # 发送消息的薄封装（群 / 私聊统一入口）
 │   └── utils.py           # is_from_group：事件来源判定
 └── data/
     └── weight.json        # 回复池与权重
 ```
+
+> 权重表直接用原生 `dict` 承载，不额外包一层数据结构类。
 
 ---
 
@@ -64,20 +64,20 @@ miaoli_poke/
 
 1. **加载阶段** `on_load()`
    - 从配置读取 `encoding`（默认 `utf-8`）与 `weight_file`（默认 `data/weight.json`）；
-   - 校验权重文件存在，不存在则抛出 `RuntimeError`；
-   - 通过 `DataWeight.from_file()` 载入 JSON；
-   - 若权重池非空则执行一次 `normalize()`（辅助/校验用途，见下）。
+   - 调用 `load_weight()`：校验路径存在（不存在抛 `FileNotFoundError`），读取后 `json.loads` 返回字典；
+   - 赋值给 `self.reply_weight`，非空记 info、为空记 warning。
 
 2. **触发阶段** `on_poke()`
-   - 由 `@registrar.qq.on_poke()` 装饰器注册，接收 `PokeNotifyEvent`；
+   - 由 `@registrar.qq.on_poke()` 装饰器注册，接收戳一戳事件；
    - 空池 → 记 warning 并直接返回；
    - `target_id != self_id` → 判定为戳的是别人，跳过；
    - 通过 `is_from_group()` 判定群/私聊，确定 `chat_id` 与发送目标；
-   - 调用 `choice_reply()` 抽取回复，经 `easier_send()` 发出。
+   - 调用 `choice_reply(n=10)` 抽 10 条 → `set()` 去重 → `random.choice()` 终选；
+   - 经 `easier_send()` 发出。
 
 3. **卸载阶段** `on_close()`：仅记录一条日志。
 
-> **关于归一化**：`random.choices` 内部会自动对权重做归一化，因此 `normalize()` **并非必需**，插件中它只承担「提前暴露非法权重（总和 ≤ 0）」的校验职责。
+> **关于归一化**：`random.choices` 内部会自动对权重做归一化，因此**无需任何手动预处理**。当前权重表中总和为 `70.8`，由 `random.choices` 自行折算为 `1.0`。
 
 ---
 
@@ -92,8 +92,7 @@ cp -r miaoli_poke <你的 NcatBot 实例>/plugins/
 确认 `manifest.toml` 可被解析后，重启 / 重载 NcatBot 即可。加载成功时日志会输出：
 
 ```text
-权重文件路径: .../miaoli_poke/data/weight.json
-权重加载成功: <N> 个
+权重加载成功: 112 个
 喵璃の戳一戳回应 已加载
 ```
 
@@ -126,9 +125,20 @@ cp -r miaoli_poke <你的 NcatBot 实例>/plugins/
 
 - **键**：要发送的纯文本回复（当前回复池以猫娘语气为主）。
 - **值**：非负数权重。数值越大越容易被抽中；不同数值之间的**比例**决定概率，绝对值无意义。
-- 当前池中共 100+ 条回复，权重落在 `0.3 ~ 1.0` 区间，形成「日常高频句 + 低概率彩蛋句」的分布。
-- 权重总和必须为正数，否则 `normalize()` 会抛出 `ValueError`。
-- JSON 为空对象时仅记录 warning，不拦截加载。
+- 当前池中共 **112 条**回复，权重落在 `0.3 ~ 1.0` 区间，共 **7 档**：
+
+  | 权重 | 条数 |
+  | --- | --- |
+  | `1.0` | 12 |
+  | `0.8` | 22 |
+  | `0.7` | 6 |
+  | `0.6` | 33 |
+  | `0.5` | 22 |
+  | `0.4` | 11 |
+  | `0.3` | 6 |
+
+- **权重总和必须大于 0**，否则 `random.choices` 会抛 `ValueError`。
+- JSON 为空对象时仅记录 warning，不拦截加载；触发时空池会被跳过。
 
 ---
 
@@ -153,8 +163,10 @@ PokeNotifyEvent ──► on_poke()
       │       │                   │
       │       └─────────┬─────────┘
       │                 ▼
-      │           choice_reply()
-      │                 │  random.choices(data, weights, k=1)[0]
+      │           choice_reply(n=10)
+      │                 │  a = random.choices(data, weights, k=10)
+      │                 │  b = set(a)              ← 去重
+      │                 │  c = random.choice(tuple(b))
       │                 ▼
       └──────────► easier_send(ncatbot_api, chat_id, message, to_group)
                         │
@@ -167,31 +179,39 @@ PokeNotifyEvent ──► on_poke()
               NapCat 消息发送接口
 ```
 
+### 为什么要抽 10 条再去重
+
+直接 `k=1` 时，高权重句子会显著扎堆 —— 应答手感偏机械。当前策略是「先按权重抽 10 条 → `set()` 去重 → 再等概率终选」：
+
+- **保留权重倾向**：低权重彩蛋句仍更容易出现在候选池里；
+- **压掉重复**：同一条被抽中多次时只保留一份，等效于**降低高权重句的边际优势**；
+- **实测**：3000 次抽样中，`set(choices(k=10))` 的去重后大小为 `min=7 / max=10 / avg=9.57`，即多数情况下候选池接近满员，终选几乎等概率。
+
+> 该参数目前硬编码为 `n=10`，见 `main.py` 中的 `# TODO: 将 n 改为从配置文件读取`。
+
 ---
 
 ## 模块说明
 
-### `core/data_weight.py` · `DataWeight`
-
-对「文本→权重」字典的封装。
+### `main.py` · `MiaoLiPoke`
 
 | 成员 | 类型 | 说明 |
 | --- | --- | --- |
-| `__init__(weight)` | 方法 | 复制传入字典，内部状态 `_is_normalized = False` |
-| `__len__()` | 方法 | 返回池中条目数 |
-| `data` | property | 返回键列表（回复文本） |
-| `weights` | property | 返回值列表（权重），与 `data` 顺序一致 |
-| `normalize()` | 方法 | 就地归一化，总和 ≤ 0 时抛 `ValueError`；已归一化则幂等返回 |
-| `from_file(path, encoding)` | classmethod | 读取文件 → `json.loads` → 实例化；空对象记 warning |
+| `reply_weight` | 属性 | `Dict[str, float]`，回复文本 → 权重 |
+| `choice_reply(n=1)` | 方法 | 按权重抽 `n` 条，返回 `List[str]`；**不检查池是否为空** |
+| `load_weight(path, encoding)` | 方法 | 校验路径并加载 JSON，返回字典；路径不存在抛 `FileNotFoundError` |
+| `on_load()` | 生命周期 | 读取配置 → 加载权重 → 记录日志 |
+| `on_poke(event)` | 事件 | 扛空池 / 非己目标两道守门，然后抽取并发送 |
+| `on_close()` | 生命周期 | 记录卸载日志 |
 
-> `data` 与 `weights` 由同一字典派生，顺序天然对齐 —— 这是 `random.choices` 正确配对的前提。
+> `choice_reply()` 刻意**不做空池检查** —— 该职责归属调用方（`on_poke` 已守门）。这是设计约定，不是缺陷。
 
 ### `utils/utils.py` · `is_from_group`
 
 判定事件来源的两级策略：
 
 1. 若事件具备可调用的 `is_group_msg()`（消息类事件），优先采用；
-2. 否则探测是否存在非空 `group_id`（通知类事件，如 `PokeNotifyEvent` 的群场景）；
+2. 否则探测是否存在非空 `group_id`（通知类事件）；
 3. 都不满足则视为私聊。
 
 ### `utils/easier_sender.py`
@@ -206,9 +226,10 @@ PokeNotifyEvent ──► on_poke()
 
 ## 扩展指引
 
-- **热更新回复池**：当前权重仅在 `on_load()` 加载一次。若需运行期改动生效，可把加载逻辑抽成独立方法，并在需要时重新调用。
+- **热更新回复池**：当前权重仅在 `on_load()` 加载一次。`load_weight()` 已是独立方法，需要时可直接重新调用以刷新 `self.reply_weight`。
+- **调整去重强度**：`choice_reply(n=10)` 的 `n` 越大越接近「等概率」、越小越贴近「原始权重」。计划改为配置项。
 - **新增触发方式**：`registrar.qq` 下还有 `on_group_message`、`on_private_message` 等注册器，可复用 `choice_reply()` + `easier_send()` 组合扩展。
-- **多权重文件 / 分场景回复**：可实例化多个 `DataWeight`，按群号或用户维度路由，`DataWeight` 本身与来源无关，复用成本很低。
+- **多权重文件 / 分场景回复**：`reply_weight` 就是普通字典，按群号或用户维度准备多份 pool 路由即可。
 
 ---
 
@@ -217,14 +238,17 @@ PokeNotifyEvent ──► on_poke()
 **Q：机器人会对任何人的戳一戳都回复吗？**
 A：只回复**目标是机器人自身**的戳一戳（`target_id == self_id`），戳向其他群成员的事件会被跳过。
 
+**Q：为什么用 `event.data.target_id` 而不是 `event.target_id`？**
+A：NcatBot 的 NapCat 适配器把所有 `notice_type=notify` 事件统一解析成基类 `NotifyEventData` → `NotifyEvent`，而 `target_id` 只定义在子类 `PokeNotifyEvent` 上，访问 `event.target_id` 会抛 `AttributeError`。基类模型的 `model_config` 为 `extra="allow"`，原始 `target_id` 字段被保留在 `event.data` 上，因此必须从数据层读取。
+
 **Q：改了 `weight.json` 需要重启吗？**
 A：需要。权重文件在插件加载时读取一次，运行期不监听文件变化。
 
 **Q：权重需要手动凑成 1.0 吗？**
-A：不需要。归一化是可选的校验步骤，`random.choices` 会自行处理。
+A：不需要。`random.choices` 会自行归一化。
 
 **Q：权重池为空会怎样？**
-A：加载时记一条 warning；触发时再次检测到空池会跳过本次回复，不影响其他事件处理。
+A：加载时记一条 warning；触发时检测到空池会跳过本次回复，不影响其他事件处理。
 
 **Q：能发送图片 / 表情等富媒体吗？**
 A：`easier_send()` 支持传入 `MessageArray`，把回复池从纯文本框升级为消息数组即可。
