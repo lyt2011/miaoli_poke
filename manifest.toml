@@ -1,0 +1,9 @@
+name = "miaoli_poke"
+version = "0.1.0"
+main = "main.py"
+author = "超可爱乃依"
+description = "为喵璃提供戳一戳的事件处理扩展"
+entry_class = "MiaoLiPoke"
+pip_dependencies = []
+
+[dependencies]
